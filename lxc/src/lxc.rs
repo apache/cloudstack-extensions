@@ -949,4 +949,312 @@ mod tests {
         assert!(l.dispatch("getconsole", &payload()).is_err());
         assert!(l.dispatch("bogus", &payload()).is_err());
     }
+
+    fn param_payload(params: serde_json::Value) -> Payload {
+        Payload {
+            vm: Some(vm()),
+            parameters: Some(params),
+            ..Default::default()
+        }
+    }
+
+    const MISSING: (&str, i32, &str, &str) = ("lxc-info", 1, "", "i-2-10-VM doesn't exist");
+
+    #[test]
+    fn create_with_clone_and_storage_options() {
+        let s = settings(
+            r#", "clone_from": "golden", "clone_snapshot": "true", "backingstore": "btrfs""#,
+        );
+        let m = Mock::new(vec![MISSING]);
+        Lxc::new(&s, &m).dispatch("create", &payload()).unwrap();
+        assert_eq!(
+            m.seen.borrow()[1],
+            "lxc-copy -n golden -N i-2-10-VM -s -B btrfs"
+        );
+    }
+
+    #[test]
+    fn create_with_custom_template_has_no_download_args() {
+        let s = settings(
+            r#", "template": "busybox", "backingstore": "lvm", "fssize": "10G", "template_options": "--foo bar""#,
+        );
+        let m = Mock::new(vec![MISSING]);
+        Lxc::new(&s, &m).dispatch("create", &payload()).unwrap();
+        assert_eq!(
+            m.seen.borrow()[1],
+            "lxc-create -n i-2-10-VM -t busybox -B lvm --fssize 10G -- --foo bar"
+        );
+    }
+
+    #[test]
+    fn create_with_variant() {
+        let s = settings(r#", "variant": "cloud""#);
+        let m = Mock::new(vec![MISSING]);
+        Lxc::new(&s, &m).dispatch("create", &payload()).unwrap();
+        assert!(m.seen.borrow()[1].ends_with("-a amd64 --variant cloud"));
+    }
+
+    #[test]
+    fn create_fails_if_container_exists() {
+        let s = settings("");
+        let m = Mock::new(vec![("lxc-info", 0, "STOPPED", "")]);
+        let e = Lxc::new(&s, &m).dispatch("create", &payload()).unwrap_err();
+        assert!(e.0.contains("already exists"));
+        assert_eq!(m.seen.borrow().len(), 1, "nothing destroyed or created");
+    }
+
+    #[test]
+    fn create_rolls_back_on_lxc_create_failure() {
+        let s = settings("");
+        let m = Mock::new(vec![MISSING, ("lxc-create", 1, "", "no such image")]);
+        let e = Lxc::new(&s, &m).dispatch("create", &payload()).unwrap_err();
+        assert!(e.0.contains("no such image"));
+        assert!(m.seen.borrow().last().unwrap().starts_with("lxc-destroy"));
+    }
+
+    #[test]
+    fn create_in_bridge_mode_sets_up_bridges_first() {
+        let s = settings(r#", "vlan_mode": "bridge""#);
+        let m = Mock::new(vec![MISSING]);
+        Lxc::new(&s, &m).dispatch("create", &payload()).unwrap();
+        let seen = m.seen.borrow();
+        assert!(seen[2].contains("ip link add name breth1-1910 type bridge"));
+        assert!(seen[3].contains("lxc.net.0.link = breth1-1910"));
+        assert!(seen[4].starts_with("lxc-start"));
+    }
+
+    #[test]
+    fn renders_ipv6_empty_nics_and_extra_config() {
+        let s = settings(
+            r#", "static_ip": "true", "lxc_config": "lxc.apparmor.profile = generated; lxc.start.auto = 1""#,
+        );
+        let mut v = vm();
+        v.nics = vec![Nic {
+            ip6address: Some("fd00::10".into()),
+            ip6cidr: Some("fd00::/56".into()),
+            ip6gateway: Some("fd00::1".into()),
+            default_nic: true,
+            ..Default::default()
+        }];
+        let text = render_config(&s, &v).unwrap().join("\n");
+        assert!(text.contains("lxc.net.0.ipv6.address = fd00::10/56"));
+        assert!(text.contains("lxc.net.0.ipv6.gateway = fd00::1"));
+        assert!(!text.contains("hwaddr"));
+        let n = text.find("lxc.apparmor.profile = generated").unwrap();
+        assert!(
+            n < text.find(END_MARK).unwrap(),
+            "extra config inside the managed block"
+        );
+        assert!(text.contains("lxc.start.auto = 1"));
+
+        v.nics.clear();
+        assert!(render_config(&s, &v)
+            .unwrap()
+            .contains(&"lxc.net.0.type = empty".to_string()));
+    }
+
+    #[test]
+    fn renders_without_cpu_limit_and_with_min_ram_only() {
+        let s = settings(r#", "limit_cpu": "false""#);
+        let mut v = vm();
+        v.max_ram = None;
+        let text = render_config(&s, &v).unwrap().join("\n");
+        assert!(!text.contains("cpu.max"));
+        assert!(text.contains("lxc.cgroup2.memory.max = 536870912"));
+        assert!(!text.contains("memory.low"));
+    }
+
+    #[test]
+    fn rejects_invalid_addresses() {
+        let s = settings(r#", "static_ip": "true""#);
+        for (ip, mask, gw) in [
+            ("10.1.1.300", "255.255.255.0", "10.1.1.1"),
+            ("10.1.1.10", "255.0.255.0", "10.1.1.1"),
+            ("10.1.1.10", "255.255.255.0", "gw; reboot"),
+        ] {
+            let mut v = vm();
+            v.nics[1].ip = Some(ip.into());
+            v.nics[1].netmask = Some(mask.into());
+            v.nics[1].gateway = Some(gw.into());
+            assert!(render_config(&s, &v).is_err(), "{ip} {mask} {gw}");
+        }
+    }
+
+    #[test]
+    fn unsupported_broadcast_type_fails_create_before_start() {
+        let s = settings("");
+        let mut p = payload();
+        p.vm.as_mut().unwrap().nics[0].broadcast_uri = Some("vxlan://5000".into());
+        let m = Mock::new(vec![MISSING]);
+        let e = Lxc::new(&s, &m).dispatch("create", &p).unwrap_err();
+        assert!(e.0.contains("vxlan"));
+        assert!(!m.seen.borrow().iter().any(|c| c.starts_with("lxc-start")));
+        assert!(m.seen.borrow().last().unwrap().starts_with("lxc-destroy"));
+    }
+
+    #[test]
+    fn start_states() {
+        let s = settings("");
+        let m = Mock::new(vec![("lxc-info", 0, "RUNNING", "")]);
+        Lxc::new(&s, &m).dispatch("start", &payload()).unwrap();
+        assert_eq!(m.seen.borrow().len(), 1, "running: nothing to do");
+
+        let m = Mock::new(vec![("lxc-info", 0, "FROZEN", "")]);
+        Lxc::new(&s, &m).dispatch("start", &payload()).unwrap();
+        assert_eq!(m.seen.borrow()[1], "lxc-unfreeze -n i-2-10-VM");
+
+        let m = Mock::new(vec![MISSING]);
+        assert!(Lxc::new(&s, &m).dispatch("start", &payload()).is_err());
+
+        let m = Mock::new(vec![("lxc-info", 0, "STOPPED", "")]);
+        Lxc::new(&s, &m).dispatch("start", &payload()).unwrap();
+        let seen = m.seen.borrow();
+        assert!(
+            seen[1].contains("# BEGIN cloudstack-lxc"),
+            "config rewritten on start"
+        );
+        assert!(seen[2].starts_with("lxc-start"));
+    }
+
+    #[test]
+    fn stop_frozen_unfreezes_first() {
+        let s = settings("");
+        let m = Mock::new(vec![("lxc-info", 0, "FROZEN", "")]);
+        Lxc::new(&s, &m).dispatch("stop", &payload()).unwrap();
+        let seen = m.seen.borrow();
+        assert_eq!(seen[1], "lxc-unfreeze -n i-2-10-VM");
+        assert!(seen[2].starts_with("lxc-stop -n i-2-10-VM -t 60"));
+    }
+
+    #[test]
+    fn reboot_states() {
+        let s = settings("");
+        let m = Mock::new(vec![("lxc-info", 0, "RUNNING", "")]);
+        Lxc::new(&s, &m).dispatch("reboot", &payload()).unwrap();
+        assert_eq!(m.seen.borrow()[1], "lxc-stop -n i-2-10-VM -r");
+
+        let m = Mock::new(vec![("lxc-info", 0, "STOPPED", "")]);
+        Lxc::new(&s, &m).dispatch("reboot", &payload()).unwrap();
+        assert!(m.seen.borrow().last().unwrap().starts_with("lxc-start"));
+
+        let m = Mock::new(vec![MISSING]);
+        assert!(Lxc::new(&s, &m).dispatch("reboot", &payload()).is_err());
+    }
+
+    #[test]
+    fn lxc_info_errors_are_not_treated_as_missing() {
+        let s = settings("");
+        let m = Mock::new(vec![("lxc-info", 1, "", "Permission denied")]);
+        let l = Lxc::new(&s, &m);
+        assert!(l.dispatch("status", &payload()).is_err());
+        assert!(l.dispatch("delete", &payload()).is_err());
+        assert!(l.dispatch("stop", &payload()).is_err());
+    }
+
+    #[test]
+    fn state_parsing() {
+        assert_eq!(State::parse("State:          RUNNING\n"), State::Running);
+        assert_eq!(State::parse("stopped"), State::Stopped);
+        assert_eq!(State::parse("STARTING").power_state(), "unknown");
+    }
+
+    #[test]
+    fn missing_name_or_vm() {
+        let s = settings("");
+        let m = Mock::new(vec![]);
+        let l = Lxc::new(&s, &m);
+        assert!(l.dispatch("status", &Payload::default()).is_err());
+        let p = Payload {
+            virtualmachinename: Some("i-2-10-VM".into()),
+            ..Default::default()
+        };
+        // status only needs the name ...
+        let m2 = Mock::new(vec![MISSING]);
+        assert!(Lxc::new(&s, &m2).dispatch("status", &p).is_ok());
+        // ... create needs the full VM
+        assert!(Lxc::new(&s, &m2).dispatch("create", &p).is_err());
+        let bad = Payload {
+            virtualmachinename: Some("i-2;reboot".into()),
+            ..Default::default()
+        };
+        assert!(l.dispatch("stop", &bad).is_err());
+        assert!(m.seen.borrow().is_empty());
+    }
+
+    #[test]
+    fn snapshot_actions() {
+        let s = settings("");
+        let m = Mock::new(vec![
+            (
+                "lxc-snapshot -n i-2-10-VM -L",
+                0,
+                "snap0 (/x/snaps) 2026:01:01 00:00:00\n",
+                "",
+            ),
+            ("lxc-info", 0, "RUNNING", ""),
+        ]);
+        let l = Lxc::new(&s, &m);
+
+        let v = l.dispatch("ListSnapshots", &payload()).unwrap().unwrap();
+        assert_eq!(v["printmessage"], "true");
+        assert_eq!(v["message"][0]["name"], "snap0");
+
+        l.dispatch("CreateSnapshot", &payload()).unwrap();
+        assert_eq!(m.seen.borrow().last().unwrap(), "lxc-snapshot -n i-2-10-VM");
+
+        l.dispatch(
+            "createsnapshot",
+            &param_payload(json!({"snap_comment": "it's $(bad)"})),
+        )
+        .unwrap();
+        let last = m.seen.borrow().last().unwrap().clone();
+        assert!(last.contains(r#"printf '%s\n' 'it'\''s $(bad)' > "$f""#));
+        assert!(last.contains("lxc-snapshot -n i-2-10-VM -c \"$f\""));
+
+        m.seen.borrow_mut().clear();
+        l.dispatch(
+            "RestoreSnapshot",
+            &param_payload(json!({"snap_name": "snap0"})),
+        )
+        .unwrap();
+        let seen = m.seen.borrow().clone();
+        let stop = seen.iter().position(|c| c.starts_with("lxc-stop")).unwrap();
+        let restore = seen.iter().position(|c| c.contains("-r snap0")).unwrap();
+        let start = seen
+            .iter()
+            .position(|c| c.starts_with("lxc-start"))
+            .unwrap();
+        assert!(stop < restore && restore < start, "{seen:?}");
+
+        l.dispatch(
+            "DeleteSnapshot",
+            &param_payload(json!({"snap_name": "snap0"})),
+        )
+        .unwrap();
+        assert_eq!(
+            m.seen.borrow().last().unwrap(),
+            "lxc-snapshot -n i-2-10-VM -d snap0"
+        );
+
+        assert!(l.dispatch("DeleteSnapshot", &payload()).is_err());
+        assert!(l
+            .dispatch(
+                "DeleteSnapshot",
+                &param_payload(json!({"snap_name": "../x"}))
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn freeze_unfreeze() {
+        let s = settings("");
+        let m = Mock::new(vec![]);
+        let l = Lxc::new(&s, &m);
+        l.dispatch("Freeze", &payload()).unwrap();
+        l.dispatch("UNFREEZE", &payload()).unwrap();
+        assert_eq!(
+            *m.seen.borrow(),
+            ["lxc-freeze -n i-2-10-VM", "lxc-unfreeze -n i-2-10-VM"]
+        );
+    }
 }

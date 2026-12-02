@@ -322,9 +322,28 @@ rootfs, so set `timeout` to a realistic value.
 ## Development
 
 ```bash
-cargo test          # unit tests, including a mock executor for the action flows
-cargo clippy --all-targets
+cargo test                  # unit + integration tests
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
 ```
+
+Tests come in two layers:
+
+* **Unit tests** (`src/*.rs`) cover payload parsing, settings precedence
+  and validation, config rendering, output parsing, and SSH/sudo command
+  construction. They also test every action against a mock executor that
+  records the scripts it would run.
+* **Integration tests** (`tests/cli.rs`) run the compiled binary exactly as
+  the management server does (`<action> <payload> <timeout>`) against a fake
+  LXC host. The fake host is a set of `sh` stubs for `lxc-*`, `ip`, `ssh`,
+  `sshpass` and `sudo` placed first on `PATH`, and it keeps container state
+  on disk. They cover the full lifecycle, rollback, idempotency, VLAN modes,
+  snapshots, freeze, the timeout deadline, malicious input, and the SSH
+  transport. The fake `ssh` runs the remote command locally, so the quoting
+  is tested end to end.
+
+Neither layer needs LXC or root. CI (`.github/workflows/lxc.yml`) runs
+fmt, clippy, the tests and a release build on every PR that touches `lxc/`.
 
 Debug logs are written to `/var/log/cloudstack/extensions/lxc-extension.log`.
 Override the path with `CLOUDSTACK_LXC_LOG=/path`, or disable logging with
