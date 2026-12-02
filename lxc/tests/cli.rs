@@ -81,7 +81,7 @@ case "$tool" in
         for f in "$D"/snaps/*; do
           [ -f "$f" ] || continue; found=1
           echo "$(basename "$f") ($D/snaps) 2026:01:02 03:04:05"
-          [ -s "$f" ] && sed 's/^/    /' "$f"
+          [ -s "$f" ] && cat "$f"
         done
         [ $found = 1 ] || echo "No snapshots" ;;
       *)

@@ -15,12 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Resolution of extension settings from the three `externaldetails`
-//! sections.
+//! Resolution of extension settings from the `externaldetails` sections.
 //!
 //! Lookup order is most specific first: `virtualmachine` → `host` →
-//! `extension`. The `virtualmachine` section is populated from template and
-//! instance details, which may be under the control of end users, so only
+//! `resourcemap` (details given when registering the extension with a
+//! cluster) → `extension`. The `virtualmachine` section is populated from
+//! template, service offering and instance details (`deployVirtualMachine`
+//! accepts `externaldetails`), which are under the control of end users, so only
 //! the keys in [`VM_OVERRIDABLE`] are honoured there. Everything that
 //! affects where commands run or what ends up in the container config
 //! verbatim must come from the host or extension.
@@ -106,6 +107,7 @@ pub struct Settings {
 struct Lookup {
     vm: HashMap<String, String>,
     host: HashMap<String, String>,
+    resource_map: HashMap<String, String>,
     extension: HashMap<String, String>,
 }
 
@@ -122,6 +124,7 @@ impl Lookup {
             None
         };
         vm.or_else(|| pick(&self.host))
+            .or_else(|| pick(&self.resource_map))
             .or_else(|| pick(&self.extension))
     }
 
@@ -152,6 +155,7 @@ impl Settings {
         let l = Lookup {
             vm: p.details("virtualmachine"),
             host: p.details("host"),
+            resource_map: p.details("resourcemap"),
             extension: p.details("extension"),
         };
 
@@ -314,6 +318,21 @@ mod tests {
             }
             _ => panic!("expected ssh"),
         }
+    }
+
+    #[test]
+    fn cluster_registration_details_sit_between_host_and_extension() {
+        let p = payload(
+            r#"{"externaldetails": {
+                "extension": {"bridge": "ext-br", "vlan_mode": "none", "stop_timeout": "10"},
+                "resourcemap": {"bridge": "cluster-br", "vlan_mode": "bridge"},
+                "host": {"host": "10.0.0.5", "vlan_mode": "filter"}
+            }}"#,
+        );
+        let s = Settings::from_payload(&p).unwrap();
+        assert_eq!(s.bridge, "cluster-br");
+        assert_eq!(s.vlan_mode, VlanMode::Filter);
+        assert_eq!(s.stop_timeout, 10);
     }
 
     #[test]

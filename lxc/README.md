@@ -36,6 +36,7 @@ single, dependency-free binary.
 9. [Security notes](#security-notes)
 10. [Limitations](#limitations)
 11. [Development](#development)
+12. [Testing](#testing)
 
 ## Architecture
 
@@ -105,13 +106,15 @@ The binary is at `target/<target>/release/lxc-extension`.
 
 ## Installation and setup
 
-The examples use CloudMonkey (`cmk`). The same steps work in the UI.
+The examples show the API calls (CloudMonkey `cmk` syntax). The same steps
+work in the UI. `test/e2e/cloudstack-e2e.sh` runs exactly this sequence
+against a real management server.
 
-### 1. Create the extension
+### 1. Install the binary and create the extension
 
 ```bash
-cmk create extension name=lxc type=Orchestrator path=lxc-extension \
-    details[0].key=bridge details[0].value=cloudbr0
+cmk create extension name=lxc type=Orchestrator path=lxc-extension state=Enabled \
+    details[0].bridge=cloudbr0 details[0].vlan_mode=filter
 ```
 
 CloudStack resolves the entry point to
@@ -119,94 +122,129 @@ CloudStack resolves the entry point to
 binary there on **every** management server:
 
 ```bash
-install -o cloud -g cloud -m 0755 lxc-extension \
+install -D -o cloud -g cloud -m 0755 lxc-extension \
     /usr/share/cloudstack-management/extensions/lxc/lxc-extension
 ```
 
-### 2. Create a cluster and register the extension
+`listExtensions` reports `pathready: true` once every management server has
+the binary.
 
-Create a cluster with hypervisor `External` and extension `lxc`, or
-register the extension on an existing External cluster:
+### 2. Create a cluster and register the extension
 
 ```bash
 cmk add cluster zoneid=<zone> podid=<pod> clustername=lxc-cluster \
-    clustertype=CloudManaged hypervisor=External extensionid=<extension-id>
+    clustertype=CloudManaged hypervisor=External
+cmk register extension extensionid=<extension> resourcetype=Cluster resourceid=<cluster> \
+    details[0].stop_timeout=30
 ```
+
+Details given here apply to all hosts in the cluster (see
+[Configuration reference](#configuration-reference)).
 
 ### 3. Add LXC hosts
 
-Each LXC machine is one CloudStack host. Put the connection details on the
-host:
+Each LXC machine is one CloudStack host. The `url`, `username` and
+`password` parameters are required by the API but not used. The connection
+settings go in `externaldetails`:
 
 ```bash
 cmk add host zoneid=<zone> podid=<pod> clusterid=<cluster> hypervisor=External \
-    url=http://10.0.0.5 username=root password=unused \
-    details[0].key=host     details[0].value=10.0.0.5 \
-    details[1].key=username details[1].value=cloudstack \
-    details[2].key=sshkey   details[2].value=/var/lib/cloudstack/management/.ssh/id_lxc
+    url=http://10.0.0.5 username=External password=External \
+    externaldetails[0].host=10.0.0.5 \
+    externaldetails[0].username=cloudstack \
+    externaldetails[0].sshkey=/var/lib/cloudstack/management/.ssh/id_lxc
 ```
 
-`sshkey` can be a path on the management server or the PEM key itself. An
-inline key is written to a 0600 temporary file for the duration of the call.
+See [SSH credentials](#ssh-credentials) for where a key can be stored.
 
 ### 4. Create a template
 
-Register a template with hypervisor `External`, extension `lxc`, a dummy
-URL, and these **External Details**:
+```bash
+cmk register template name=alpine-3.24 displaytext="Alpine 3.24 (LXC)" zoneid=<zone> \
+    hypervisor=External format=External url=http://lxc.invalid/alpine-3.24 \
+    extensionid=<extension> ostypeid=<"Other Linux (64-bit)"> \
+    externaldetails[0].dist=alpine externaldetails[0].release=3.24 externaldetails[0].arch=amd64
+```
 
-| key       | example    |
-|-----------|------------|
-| `dist`    | `ubuntu`   |
-| `release` | `noble`    |
-| `arch`    | `amd64`    |
-| `variant` | `cloud` (optional) |
+| External detail | example | |
+|-----------------|---------|--|
+| `dist`    | `ubuntu`, `debian`, `alpine` | required for the `download` template |
+| `release` | `noble`, `bookworm`, `3.24`  | required for the `download` template |
+| `arch`    | `amd64` (default), `arm64`   | |
+| `variant` | `cloud`                      | optional |
 
 Each template maps to one image from the LXC `download` template
-(`lxc-create -t download -- --list` lists the available images).
-Alternatively, set `clone_from` on the host or extension to clone a golden
-container with `lxc-copy`.
+(`lxc-create -t download -n x -- --list` lists them). The URL is a
+placeholder and is never downloaded. Instead of an image, you can set
+`clone_from` on the host, cluster or extension to clone a golden container
+with `lxc-copy`.
 
 ### 5. Deploy
 
-Deploy an instance from the template. CloudStack picks an LXC host in the
-cluster. The container is created, configured, started, and reported as
-`Running`.
+Deploy an instance from the template on an L2, shared or isolated network.
+CloudStack picks an LXC host in the cluster. The container is created,
+configured, started, and reported as `Running`.
+
+### SSH credentials
+
+`sshkey` can be a **path** to a private key on the management server(s) or
+the **PEM key itself**. A path works at every level and keeps the key out of
+the database, so it is the recommended option. An inline key is written to a
+0600 temporary file for the duration of each call. CloudStack (checked on
+4.23) limits where an inline key can be stored:
+
+| Where | Inline PEM key | Key path |
+|-------|----------------|----------|
+| extension details (`createExtension`/`updateExtension`) | works (values up to 4096 chars) | works |
+| cluster details (`registerExtension`) | **does not reach the extension**: `sshkey` and `password` are stored as hidden details, and hidden details are left out of the payload | works (use another level for the key) |
+| host details (`addHost externaldetails`) | **rejected**: values are limited to 255 characters | works |
+
+`password` (with `sshpass` on the management server) works at extension and
+host level only, for the same reason. Do **not** list `sshkey` or `password`
+in the extension's `reservedresourcedetails`. Reserved names are stored as
+hidden details and are therefore never sent to the extension either.
 
 ## Configuration reference
 
-Details are looked up in this order: **template/instance** →
-**host** → **extension**. Template/instance details can only set the keys
-marked "VM" below (see [Security notes](#security-notes)).
+Details are looked up in this order, most specific first:
+
+1. **VM**: template, service offering and instance `externaldetails`
+   (only the keys marked "VM" below; see [Security notes](#security-notes))
+2. **host**: `addHost`/`updateHost` `externaldetails`
+3. **cluster**: `registerExtension` details
+4. **extension**: `createExtension`/`updateExtension` details
+
+"host/…" in the table means host, cluster or extension.
 
 | Key | Scope | Default | Description |
 |-----|-------|---------|-------------|
-| `transport` | host/ext | `ssh` | `ssh` or `local` (management server is the LXC host). |
-| `host` | host/ext | — | Address of the LXC host (`url` is also accepted). Required for `ssh`. |
-| `port` | host/ext | `22` | SSH port. |
-| `username` | host/ext | `root` | SSH user. |
-| `sshkey` | host/ext | — | Private key path or inline PEM. |
-| `password` | host/ext | — | SSH password (needs `sshpass`). Used only if no `sshkey` is set. |
-| `ssh_strict_host_key_checking` | host/ext | `accept-new` | Passed to `ssh -o StrictHostKeyChecking=`. |
-| `sudo` | host/ext | `true` if user ≠ root | Wrap commands in `sudo -n`. |
-| `lxc_path` | host/ext | `lxc-config lxc.lxcpath` | Container directory (`-P`). |
-| `template` | host/ext | `download` | LXC template for `lxc-create -t`. |
+| `transport` | host/… | `ssh` | `ssh` or `local` (management server is the LXC host). |
+| `host` | host/… | — | Address of the LXC host (`url` is also accepted). Required for `ssh`. |
+| `port` | host/… | `22` | SSH port. |
+| `username` | host/… | `root` | SSH user. |
+| `sshkey` | host/… | — | Private key path or inline PEM (see [SSH credentials](#ssh-credentials)). |
+| `password` | host/… | — | SSH password (needs `sshpass`). Used only if no `sshkey` is set. |
+| `ssh_strict_host_key_checking` | host/… | `accept-new` | Passed to `ssh -o StrictHostKeyChecking=`. |
+| `sudo` | host/… | `true` if user ≠ root | Wrap commands in `sudo -n`. |
+| `lxc_path` | host/… | `lxc-config lxc.lxcpath` | Container directory (`-P`). |
+| `template` | host/… | `download` | LXC template for `lxc-create -t`. |
 | `dist`, `release` | VM/host/ext | — | Image for the `download` template. Required when `template=download`. |
 | `arch` | VM/host/ext | `amd64` | Image architecture. |
 | `variant` | VM/host/ext | — | Image variant (e.g. `cloud`). |
-| `template_options` | host/ext | — | Extra arguments passed to the template after `--`. |
-| `clone_from` | host/ext | — | Clone this container with `lxc-copy` instead of `lxc-create`. |
-| `clone_snapshot` | host/ext | `false` | `lxc-copy -s` (overlay/btrfs/zfs/lvm snapshot clone). |
-| `backingstore` | host/ext | LXC default | `-B` value: `dir`, `btrfs`, `zfs`, `lvm`, `overlay`, … |
-| `fssize` | host/ext | — | `--fssize` for block-based backing stores, e.g. `10G`. |
-| `bridge` | host/ext | `cloudbr0` | Bridge for untagged NICs, and for all NICs in `filter` mode. |
-| `vlan_mode` | host/ext | `filter` | `filter`, `bridge` or `none`. See [Networking](#networking). |
-| `guest_network_device` | host/ext | `eth1` | Parent NIC for VLAN sub-interfaces (`bridge` mode). |
-| `bridge_name_template` | host/ext | `br{device}-{vlan}` | Bridge name in `bridge` mode (max 15 chars). |
-| `static_ip` | host/ext | `false` | Have LXC set the CloudStack-assigned IPv4/IPv6 and gateway on the NIC. |
-| `cgroup_version` | host/ext | `2` | `1` or `2`. |
-| `limit_cpu` | host/ext | `true` | Limit CPU time to the offering's vCPU count (`cpu.max`). |
-| `stop_timeout` | host/ext | `60` | Seconds `lxc-stop` waits for a clean shutdown before killing. |
-| `lxc_config` | host/ext | — | Extra raw LXC config lines, separated by `;` or newlines. |
+| `template_options` | host/… | — | Extra arguments passed to the template after `--`. |
+| `clone_from` | host/… | — | Clone this container with `lxc-copy` instead of `lxc-create`. |
+| `clone_snapshot` | host/… | `false` | `lxc-copy -s` (overlay/btrfs/zfs/lvm snapshot clone). |
+| `backingstore` | host/… | LXC default | `-B` value: `dir`, `btrfs`, `zfs`, `lvm`, `overlay`, … |
+| `fssize` | host/… | — | `--fssize` for block-based backing stores, e.g. `10G`. |
+| `bridge` | host/… | `cloudbr0` | Bridge for untagged NICs, and for all NICs in `filter` mode. |
+| `vlan_mode` | host/… | `filter` | `filter`, `bridge` or `none`. See [Networking](#networking). |
+| `guest_network_device` | host/… | `eth1` | Parent NIC for VLAN sub-interfaces (`bridge` mode). |
+| `bridge_name_template` | host/… | `br{device}-{vlan}` | Bridge name in `bridge` mode (max 15 chars). |
+| `static_ip` | host/… | `false` | Have LXC set the CloudStack-assigned IPv4/IPv6 and gateway on the NIC. |
+| `cgroup_version` | host/… | `2` | `1` or `2`. |
+| `limit_cpu` | host/… | `true` | Limit CPU time to the offering's vCPU count (`cpu.max`). |
+| `stop_timeout` | host/… | `60` | Seconds `lxc-stop` waits for a clean shutdown before killing. |
+| `lxc_config` | host/… | — | Extra raw LXC config lines, separated by `;` or newlines. |
 
 Resource mapping:
 
@@ -290,10 +328,12 @@ rootfs, so set `timeout` to a realistic value.
 ## Security notes
 
 * **Template and instance details are untrusted.** Anyone who can register
-  a template can set its External Details. Only `dist`, `release`, `arch`
+  a template can set its External Details, and `deployVirtualMachine`
+  accepts `externaldetails` from end users. Only `dist`, `release`, `arch`
   and `variant` are read from that scope, and they must match
   `[A-Za-z0-9_.-]`. Connection settings, `clone_from`, `lxc_config` and so
-  on are read only from host and extension details, which only admins set.
+  on are read only from host, cluster and extension details, which only
+  admins set.
 * Every value passed to the LXC host is shell-quoted. Values written into
   the container config are validated (MACs, IPs and netmasks are parsed, and
   line breaks are rejected).
@@ -327,34 +367,51 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-Tests come in two layers:
+Debug logs are written to `/var/log/cloudstack/extensions/lxc-extension.log`
+on the management server. Override the path with `CLOUDSTACK_LXC_LOG=/path`,
+or disable logging with `CLOUDSTACK_LXC_LOG=none`. Nothing is written to
+stderr, because CloudStack merges it into the JSON response. To run the
+binary by hand against a payload file: `lxc-extension status payload.json 60`.
 
-* **Unit tests** (`src/*.rs`) cover payload parsing, settings precedence
-  and validation, config rendering, output parsing, and SSH/sudo command
-  construction. They also test every action against a mock executor that
-  records the scripts it would run.
-* **Integration tests** (`tests/cli.rs`) run the compiled binary exactly as
-  the management server does (`<action> <payload> <timeout>`) against a fake
-  LXC host. The fake host is a set of `sh` stubs for `lxc-*`, `ip`, `ssh`,
-  `sshpass` and `sudo` placed first on `PATH`, and it keeps container state
-  on disk. They cover the full lifecycle, rollback, idempotency, VLAN modes,
-  snapshots, freeze, the timeout deadline, malicious input, and the SSH
-  transport. The fake `ssh` runs the remote command locally, so the quoting
-  is tested end to end.
+## Testing
 
-Neither layer needs LXC or root. CI (`.github/workflows/lxc.yml`) runs
-fmt, clippy, the tests and a release build on every PR that touches `lxc/`.
+There are four layers. The first two need neither LXC nor root. The last two
+use real LXC and a real CloudStack management server.
 
-Debug logs are written to `/var/log/cloudstack/extensions/lxc-extension.log`.
-Override the path with `CLOUDSTACK_LXC_LOG=/path`, or disable logging with
-`CLOUDSTACK_LXC_LOG=none`. Nothing is written to stderr, because CloudStack
-merges it into the JSON response.
+| Layer | Where | What it proves |
+|-------|-------|----------------|
+| Unit tests | `src/*.rs` | Payload parsing, settings precedence and validation, config rendering, output parsing, SSH/sudo command construction, and every action against a mock executor. |
+| Integration tests | `tests/cli.rs` | The compiled binary, invoked as `<action> <payload> <timeout>`, against a stateful fake LXC host (`sh` stubs for `lxc-*`, `ip`, `ssh`, `sshpass`, `sudo`), including SSH quoting end to end. |
+| Real LXC | `test/e2e/real-lxc.sh` | The binary against real LXC: cgroup v2 limits read back from the kernel, MAC address, VLAN tagging with real traffic, static IP, reboot, freeze, snapshot restore, the per-VLAN bridge mode, SSH to localhost, rollback. |
+| CloudStack end to end | `test/e2e/cloudstack-e2e.sh` | A real management server (4.21+) runs the extension. Covers createExtension → cluster → host → template → deploy on a VLAN network, then verifies on the host: stop/start/reboot through the API, power-state sync after an out-of-band stop, all custom actions through `runCustomAction`, and expunge. |
 
-You can run the binary by hand against a payload file:
+CI runs the first two on every PR (`.github/workflows/lxc.yml`). It runs the
+last two (`.github/workflows/lxc-e2e.yml`) on the runner VM, with the
+`apache/cloudstack-simulator` image as the management server. That image is
+the full management server; only the zone's own hosts are simulated, and the
+LXC host is real.
+
+To run the real layers locally on any machine with Docker (also on macOS,
+where the LXC host runs in a privileged container):
 
 ```bash
-lxc-extension status payload.json 60
+test/e2e/local.sh --lxc-only   # real LXC only, ~3 minutes
+test/e2e/local.sh              # both layers (the simulator boots slowly under amd64 emulation)
 ```
 
-To try it without a remote host, put `{"externaldetails": {"extension":
-{"transport": "local"}}}` in the payload and run it on an LXC machine.
+To run them against your own environment, prepare an Ubuntu/Debian machine
+as the LXC host and point the scripts at it:
+
+```bash
+sudo test/e2e/setup-lxc-host.sh                     # LXC, test bridge csbr0 + VLAN 2210, ssh key
+sudo test/e2e/real-lxc.sh target/release/lxc-extension
+BIN=... CS_API=http://mgmt:8096/client/api CS_CONTAINER= CS_EXT_BASE=/usr/share/cloudstack-management/extensions \
+LXC_HOST=<lxc host as seen from the management server> LXC_KEY=/tmp/lxc-e2e-key LXC_EXEC="ssh root@<lxc host>" \
+    test/e2e/cloudstack-e2e.sh
+```
+
+`cloudstack-e2e.sh` needs the unauthenticated integration API
+(`integration.api.port`) and an existing zone with a pod. It only creates
+and removes resources named `lxc-e2e-*`, and removes leftovers from earlier
+runs. The test VLAN (`E2E_VLAN`, default 2210) must be outside the zone's
+dynamic VLAN range.

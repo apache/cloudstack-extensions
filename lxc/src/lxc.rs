@@ -118,7 +118,14 @@ impl<'a> Lxc<'a> {
     fn checked(&self, script: &str, what: &str) -> Result<String> {
         let o = self.x.run(script)?;
         if !o.success() {
-            bail!("{what} failed: {}", o.message());
+            let msg = o.message();
+            if msg.is_empty() {
+                bail!(
+                    "{what} failed with exit code {} and no output",
+                    o.code.map_or("?".into(), |c| c.to_string())
+                );
+            }
+            bail!("{what} failed: {msg}");
         }
         Ok(o.stdout)
     }
@@ -407,49 +414,60 @@ pub fn parse_ls(out: &str) -> Vec<(String, State)> {
         .collect()
 }
 
-/// Parse `lxc-snapshot -L -C`:
+/// Parse `lxc-snapshot -L -C`. Real LXC (5.x) prints the comment lines
+/// unindented right after the snapshot they belong to:
 /// ```text
 /// snap0 (/var/lib/lxc/c1/snaps) 2026:01:02 10:20:30
-///     optional comment
+/// first comment line
+/// second comment line
+/// snap1 (/var/lib/lxc/c1/snaps) 2026:01:03 11:00:00
 /// ```
+/// A line is a snapshot header only if it has exactly that shape; anything
+/// else is comment text of the preceding snapshot.
 pub fn parse_snapshots(out: &str) -> Vec<Value> {
     let mut snaps: Vec<serde_json::Map<String, Value>> = Vec::new();
     for line in out.lines() {
-        if line.trim().is_empty() || line.starts_with("No snapshots") {
-            continue;
-        }
-        if line.starts_with(char::is_whitespace) {
-            if let Some(last) = snaps.last_mut() {
-                let prev = last
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let joined = if prev.is_empty() {
-                    line.trim().to_string()
-                } else {
-                    format!("{prev} {}", line.trim())
-                };
-                last.insert("description".into(), Value::String(joined));
+        if let Some((name, path, time)) = snapshot_header(line) {
+            let mut m = serde_json::Map::new();
+            m.insert("name".into(), name.into());
+            m.insert("snaptime".into(), time.into());
+            m.insert("path".into(), path.into());
+            m.insert("description".into(), "".into());
+            snaps.push(m);
+        } else if let Some(last) = snaps.last_mut() {
+            let text = line.trim();
+            if text.is_empty() {
+                continue;
             }
-            continue;
+            let prev = last
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let joined = if prev.is_empty() {
+                text.to_string()
+            } else {
+                format!("{prev}\n{text}")
+            };
+            last.insert("description".into(), Value::String(joined));
         }
-        let mut parts = line.split_whitespace();
-        let Some(name) = parts.next() else { continue };
-        let rest: Vec<&str> = parts.collect();
-        let (path, time): (&str, Vec<&str>) = match rest.first() {
-            Some(p) if p.starts_with('(') => {
-                (p.trim_matches(|c| c == '(' || c == ')'), rest[1..].to_vec())
-            }
-            _ => ("", rest),
-        };
-        let mut m = serde_json::Map::new();
-        m.insert("name".into(), name.into());
-        m.insert("snaptime".into(), time.join(" ").into());
-        m.insert("path".into(), path.into());
-        m.insert("description".into(), "".into());
-        snaps.push(m);
     }
     snaps.into_iter().map(Value::Object).collect()
+}
+
+/// `snapN (/path/snaps) YYYY:MM:DD HH:MM:SS` -> (name, path, time)
+fn snapshot_header(line: &str) -> Option<(&str, &str, String)> {
+    let t: Vec<&str> = line.split_whitespace().collect();
+    if t.len() != 4 || line.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let path = t[1].strip_prefix('(')?.strip_suffix(')')?;
+    let is_ts = |s: &str, sep: char, parts: usize| {
+        s.split(sep).count() == parts && s.chars().all(|c| c.is_ascii_digit() || c == sep)
+    };
+    if !path.ends_with("/snaps") || !is_ts(t[2], ':', 3) || !is_ts(t[3], ':', 3) {
+        return None;
+    }
+    Some((t[0], path, format!("{} {}", t[2], t[3])))
 }
 
 fn bridge_name(s: &Settings, vlan: u16) -> Result<String> {
@@ -800,14 +818,22 @@ mod tests {
 
     #[test]
     fn parses_snapshots() {
-        let out = "snap0 (/var/lib/lxc/c1/snaps) 2026:01:02 10:20:30\n    before upgrade\nsnap1 (/var/lib/lxc/c1/snaps) 2026:01:03 11:00:00\n";
+        // verbatim shape of LXC 5.0 `lxc-snapshot -L -C`
+        let out = "snap0 (/var/lib/lxc/c1/snaps) 2026:12:02 14:24:34\nfirst line\nsecond line\nsnap1 (/var/lib/lxc/c1/snaps) 2026:12:02 14:24:35\n";
         let v = parse_snapshots(out);
         assert_eq!(v.len(), 2);
         assert_eq!(v[0]["name"], "snap0");
-        assert_eq!(v[0]["snaptime"], "2026:01:02 10:20:30");
-        assert_eq!(v[0]["description"], "before upgrade");
+        assert_eq!(v[0]["snaptime"], "2026:12:02 14:24:34");
+        assert_eq!(v[0]["description"], "first line\nsecond line");
         assert_eq!(v[1]["path"], "/var/lib/lxc/c1/snaps");
+        assert_eq!(v[1]["description"], "");
+        assert!(parse_snapshots("").is_empty());
         assert!(parse_snapshots("No snapshots\n").is_empty());
+        // comment text that merely looks similar is not a header
+        let tricky = "snap0 (/x/snaps) 2026:01:01 00:00:00\nsnap9 (see notes) and more\n";
+        let v = parse_snapshots(tricky);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0]["description"], "snap9 (see notes) and more");
     }
 
     /// Records scripts and answers based on the first matching substring.
