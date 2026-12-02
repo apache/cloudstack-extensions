@@ -1,0 +1,104 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# End-to-end tests of the LXC extension against real LXC on the runner VM
+# and a real CloudStack management server (simulator image, which ships the
+# full management server; only the zone's own hosts are simulated).
+
+name: lxc-e2e
+
+on:
+  pull_request:
+    paths:
+      - 'lxc/**'
+      - '.github/workflows/lxc-e2e.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  E2E_DIST: alpine
+  E2E_RELEASE: '3.24'
+  E2E_ARCH: amd64
+  CS_IMAGE: apache/cloudstack-simulator:4.23.0.0
+
+jobs:
+  real-lxc:
+    name: Layer 1 - binary against real LXC
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check Out
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Build
+        working-directory: lxc
+        run: cargo build --release --locked
+      - name: Prepare the runner as LXC host
+        run: sudo --preserve-env=E2E_DIST,E2E_RELEASE,E2E_ARCH lxc/test/e2e/setup-lxc-host.sh
+      - name: Run
+        run: sudo --preserve-env=E2E_DIST,E2E_RELEASE,E2E_ARCH lxc/test/e2e/real-lxc.sh "$PWD/lxc/target/release/lxc-extension"
+
+  cloudstack-e2e:
+    name: Layer 2 - CloudStack management server to LXC
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check Out
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Start management server
+        # host networking: the management server reaches the runner's sshd at 127.0.0.1
+        run: docker run -d --name cs-sim --network host "$CS_IMAGE"
+      - name: Build static binary
+        working-directory: lxc
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --release --locked --target x86_64-unknown-linux-musl
+      - name: Prepare the runner as LXC host
+        run: |
+          sudo --preserve-env=E2E_DIST,E2E_RELEASE,E2E_ARCH lxc/test/e2e/setup-lxc-host.sh
+          sudo chown "$(id -u)" /tmp/lxc-e2e-key
+      - name: Wait for management server and deploy zone
+        run: |
+          api=http://localhost:8096/client/api
+          for i in $(seq 1 180); do
+            curl -sf -G "$api" --data-urlencode command=listCapabilities --data-urlencode response=json >/dev/null && break
+            sleep 5
+          done
+          curl -sf -G "$api" --data-urlencode command=listCapabilities --data-urlencode response=json | jq -r '.listcapabilitiesresponse.capability.cloudstackversion'
+          docker exec cs-sim python3 /root/tools/marvin/marvin/deployDataCenter.py -i /root/setup/dev/advanced.cfg
+      - name: Run
+        env:
+          BIN: ${{ github.workspace }}/lxc/target/x86_64-unknown-linux-musl/release/lxc-extension
+          CS_CONTAINER: cs-sim
+          LXC_HOST: 127.0.0.1
+          LXC_KEY: /tmp/lxc-e2e-key
+          LXC_EXEC: sudo
+        run: lxc/test/e2e/cloudstack-e2e.sh
+      - name: Management server log on failure
+        if: failure()
+        run: |
+          docker exec cs-sim sh -c 'grep -E "ERROR|WARN|External|lxc-e2e" /root/vmops.log | tail -n 300' || true
+          docker exec cs-sim tail -n 200 /var/log/cloudstack/extensions/lxc-extension.log || true
